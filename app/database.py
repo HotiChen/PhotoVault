@@ -414,6 +414,70 @@ class DatabaseManager:
         self.conn.commit()
         return pid
 
+    def update_photo_ai(self, photo_id: int, category: str, tags: list, face_encodings: list):
+        self.conn.execute("UPDATE photos SET category=? WHERE id=?", (category, photo_id))
+        
+        self.conn.execute("DELETE FROM ai_tags WHERE photo_id=?", (photo_id,))
+        self.conn.executemany("INSERT OR IGNORE INTO ai_tags VALUES (?,?)",
+                              [(photo_id, t) for t in tags])
+        
+        self.conn.execute("DELETE FROM faces WHERE photo_id=?", (photo_id,))
+        
+        import json
+        import math
+        
+        # 抓出現存所有的臉部向量
+        known_faces = {}
+        rows = self.conn.execute("SELECT name, embedding FROM faces WHERE embedding IS NOT NULL").fetchall()
+        for r in rows:
+            name = r['name']
+            try:
+                emb = json.loads(r['embedding'])
+                if name not in known_faces:
+                    known_faces[name] = []
+                known_faces[name].append(emb)
+            except:
+                pass
+                
+        def euclidean_distance(v1, v2):
+            return math.sqrt(sum((a - b) ** 2 for a, b in zip(v1, v2)))
+
+        for encoding in face_encodings:
+            best_name = None
+            best_dist = 0.52 # face_recognition 閥值，低於0.52代表很可能是同一個人
+            
+            for known_name, known_encs in known_faces.items():
+                for known_enc in known_encs:
+                    dist = euclidean_distance(encoding, known_enc)
+                    if dist < best_dist:
+                        best_dist = dist
+                        best_name = known_name
+            
+            if not best_name:
+                # 建立新的人物編號
+                cursor = self.conn.execute("SELECT name FROM faces WHERE name LIKE '未命名人物 %'")
+                nums = []
+                for row in cursor.fetchall():
+                    try:
+                        n = int(row['name'].split(' ')[-1])
+                        nums.append(n)
+                    except:
+                        pass
+                next_num = max(nums) + 1 if nums else 1
+                best_name = f"未命名人物 {next_num}"
+                
+            # 將這個新臉孔也加入本次比對池
+            if best_name not in known_faces:
+                known_faces[best_name] = []
+            known_faces[best_name].append(encoding)
+            
+            self.conn.execute(
+                "INSERT INTO faces (photo_id, name, embedding) VALUES (?, ?, ?)",
+                (photo_id, best_name, json.dumps(encoding))
+            )
+            
+        self.conn.commit()
+
     # ── 統計資料（給儀表板用）────────────────────────────
     def get_monthly_counts(self) -> dict:
         rows = self.conn.execute("""

@@ -6,8 +6,9 @@ from PyQt6.QtWidgets import (
     QScrollArea, QFrame, QHBoxLayout, QMenu, QInputDialog,
     QMessageBox
 )
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt, pyqtSignal, QThread, QTimer
 from PyQt6.QtGui import QFont, QAction
+from app.ai_engine import get_ai
 
 from app.database import DatabaseManager
 
@@ -51,6 +52,134 @@ QLabel#section_label {
 QLabel#stat_num { font-size: 17px; font-weight: bold; }
 QLabel#stat_lbl { font-size: 9px; color: #555566; }
 """
+
+
+class FolderScanThread(QThread):
+    """
+    對資料夾內的所有照片進行補掃描 (AI 分析)。
+    加入評分邏輯：
+    - 閉眼/模糊: 1 星
+    - 連拍組 (Burst): 從多張中選出解析度最高且沒閉眼的 1 張打 5 星，其餘 1 星。
+    - 普通優質: 3-4 星
+    """
+    progress = pyqtSignal(int, int) # current, total
+    finished = pyqtSignal()
+
+    def __init__(self, db: DatabaseManager, folder: str):
+        super().__init__()
+        self.db = db
+        self.folder = folder
+
+    def run(self):
+        # 1. 獲取該資料夾下所有照片 (包含時間戳記排序)
+        # 注意: get_photos 預設是 date-desc
+        photos = self.db.get_photos(folder=self.folder, sort='date-asc')
+        total = len(photos)
+        if total == 0:
+            self.finished.emit()
+            return
+
+        ai = get_ai()
+        scores = {} # photo_id -> {blur: float, blink: bool, time: str, id: int}
+
+        # 2. 第一階段：逐一掃描計算 AI 分數
+        for i, p in enumerate(photos):
+            self.progress.emit(i + 1, total)
+            
+            # 針對 RAW 檔，我們掃描它預先生成的縮圖 (thumb_path)
+            target_path = None
+            if p.file_type in ('jpg', 'png', 'heic'):
+                target_path = p.path
+            elif p.file_type == 'raw' and p.thumb_path:
+                target_path = p.thumb_path
+
+            if target_path:
+                res = ai.classify_photo(target_path)
+                if res:
+                    face_encs = res.get('face_encodings', [])
+                    # 更新分類與標籤 (透過特徵比對進行命名合併)
+                    self.db.update_photo_ai(p.id, res['category'], res['tags'], face_encs)
+                    
+                    # 暫存分數用於第二階段連拍判定
+                    scores[p.id] = {
+                        'blur': res['blur_score'],
+                        'blink': res['has_blink'],
+                        'time': p.time_taken or "00:00:00",
+                        'date': p.date_taken,
+                        'id': p.id
+                    }
+
+        # 3. 第二階段：连拍組判定 (Burst Selection)
+        # 我們把時間差在 1.5 秒內的視為同一組拍攝
+        groups = []
+        if photos:
+            current_group = [photos[0]]
+            from datetime import datetime
+            
+            def to_dt(pt):
+                try:
+                    return datetime.strptime(f"{pt.date_taken} {pt.time_taken}", "%Y-%m-%d %H:%M:%S")
+                except: return datetime.min
+
+            for i in range(1, len(photos)):
+                p_prev = photos[i-1]
+                p_curr = photos[i]
+                
+                dt1 = to_dt(p_prev)
+                dt2 = to_dt(p_curr)
+                
+                # 間隔小於 1.5 秒
+                if abs((dt2 - dt1).total_seconds()) < 1.5:
+                    current_group.append(p_curr)
+                else:
+                    groups.append(current_group)
+                    current_group = [p_curr]
+            groups.append(current_group)
+
+        # 4. 第三階段：正式寫入評分
+        for group in groups:
+            if not group: continue
+            
+            # 如果這組只有一張照片
+            if len(group) == 1:
+                p = group[0]
+                s = scores.get(p.id)
+                if s:
+                    if s['blink'] or s['blur'] < 10: # 太模糊或閉眼
+                        self.db.set_rating(p.id, 1)
+                    elif s['blur'] > 50:
+                        self.db.set_rating(p.id, 4)
+                    else:
+                        self.db.set_rating(p.id, 3)
+                continue
+
+            # 如果是連拍組 (兩張以上)
+            best_p = None
+            best_val = -1000000
+            
+            # 優先準則：沒閉眼 > 清晰度高
+            for p in group:
+                s = scores.get(p.id)
+                if not s: continue
+                
+                # 計算權重分：閉眼扣 10000 分
+                val = s['blur']
+                if s['blink']: val -= 10000
+                
+                if val > best_val:
+                    best_val = val
+                    best_p = p
+            
+            # 標星
+            for p in group:
+                if best_p is None:
+                    continue # 如果全組都沒分數 (例如格式不對)，就不亂改評分
+                if p == best_p:
+                    self.db.set_rating(p.id, 5) # 萬中選一打 5 星
+                else:
+                    self.db.set_rating(p.id, 1) # 其餘視為重複連拍打 1 星
+        
+        self.finished.emit()
 
 
 class NavButton(QPushButton):
@@ -277,7 +406,7 @@ class SidebarWidget(QWidget):
         fav   = self.db.count_fav()
         dup   = self.db.count_dup()
         s5    = self.db.count_rated5()
-        raw   = len(self.db.get_photos(file_type='raw'))
+        raw   = self.db.count_photos_filtered(file_type='raw')
 
         self._stat_total.setText(str(total))
         self._stat_fav.setText(str(fav))
@@ -313,6 +442,7 @@ class SidebarWidget(QWidget):
                 on_rename=self._on_folder_rename,
                 on_delete=self._on_folder_delete,
                 on_open_finder=self._on_folder_open_finder,
+                on_ai_scan=self._on_folder_ai_scan,
             )
             self._folder_buttons[folder_name] = item
             self._folder_layout.addWidget(item)
@@ -371,6 +501,46 @@ class SidebarWidget(QWidget):
             elif p.exists():
                 subprocess.Popen(['open', '-R', str(p)])
 
+    def _on_folder_ai_scan(self, folder: str):
+        """啟動全資料夾 AI 補掃描"""
+        from app.import_dialog import DIALOG_STYLE
+        from PyQt6.QtWidgets import QDialog, QProgressBar
+        
+        dlg = QDialog(self)
+        dlg.setWindowTitle("正在進行 AI 智慧分析...")
+        dlg.setFixedSize(350, 120)
+        dlg.setStyleSheet(DIALOG_STYLE)
+        
+        l = QVBoxLayout(dlg)
+        l.setContentsMargins(20, 20, 20, 20)
+        l.addWidget(QLabel(f"正在掃描「{folder}」的照片內容..."))
+        
+        pbar = QProgressBar()
+        pbar.setFixedHeight(8)
+        pbar.setTextVisible(False)
+        pbar.setStyleSheet("""
+            QProgressBar { background: #1a1a24; border-radius: 4px; }
+            QProgressBar::chunk { background: #6c63ff; border-radius: 4px; }
+        """)
+        l.addWidget(pbar)
+        
+        status_lbl = QLabel("解析中...")
+        status_lbl.setStyleSheet("color: #555566; font-size: 11px;")
+        l.addWidget(status_lbl)
+
+        # 啟動執行緒
+        thread = FolderScanThread(self.db, folder)
+        thread.progress.connect(lambda c, t: (pbar.setMaximum(t), pbar.setValue(c), status_lbl.setText(f"進度：{c} / {t}")))
+        thread.finished.connect(dlg.accept)
+        thread.finished.connect(self.refresh)
+        thread.finished.connect(lambda: self.nav_changed.emit('all'))
+        
+        # 保持 thread 引用防止被收回
+        self._curr_thread = thread
+        thread.start()
+        
+        dlg.exec()
+
 
 # ── 資料夾列表項目元件（支援右鍵選單）──────────────────────────
 class FolderItemWidget(QWidget):
@@ -382,7 +552,7 @@ class FolderItemWidget(QWidget):
     """
 
     def __init__(self, folder_name: str, count: int, color: str,
-                 on_click, on_rename, on_delete, on_open_finder,
+                 on_click, on_rename, on_delete, on_open_finder, on_ai_scan,
                  parent=None):
         super().__init__(parent)
         self._folder_name   = folder_name
@@ -390,6 +560,7 @@ class FolderItemWidget(QWidget):
         self._on_rename     = on_rename
         self._on_delete     = on_delete
         self._on_open_finder = on_open_finder
+        self._on_ai_scan     = on_ai_scan
         self._active        = False
 
         self.setFixedHeight(30)
@@ -469,6 +640,12 @@ class FolderItemWidget(QWidget):
         act_rename = QAction("✏️  重新命名", self)
         act_rename.triggered.connect(lambda: self._on_rename(self._folder_name))
         menu.addAction(act_rename)
+
+        menu.addSeparator()
+
+        act_ai = QAction("🤖  AI 智慧分析內容", self)
+        act_ai.triggered.connect(lambda: self._on_ai_scan(self._folder_name))
+        menu.addAction(act_ai)
 
         menu.addSeparator()
 

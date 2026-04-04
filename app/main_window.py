@@ -3,7 +3,7 @@ main_window.py — 主視窗框架
 """
 from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QHBoxLayout, QVBoxLayout,
-    QSplitter, QStatusBar, QLabel, QMessageBox
+    QSplitter, QStatusBar, QLabel, QMessageBox, QStackedWidget
 )
 from PyQt6.QtCore import Qt, QSize, pyqtSignal
 from PyQt6.QtGui import QKeySequence, QShortcut
@@ -13,6 +13,11 @@ from app.sidebar import SidebarWidget
 from app.toolbar import ToolbarWidget
 from app.photo_grid import PhotoGridWidget
 from app.detail_panel import DetailPanelWidget
+from app.compare_view import CompareViewWidget
+from app.dashboard_view import DashboardViewWidget
+from app.timeline_view import TimelineViewWidget
+from app.faces_view import FacesViewWidget
+from app.smart_view import SmartAlbumsViewWidget
 
 
 STYLE = """
@@ -112,7 +117,36 @@ class MainWindow(QMainWindow):
         self.content_splitter.addWidget(self.photo_grid)
         self.content_splitter.addWidget(self.detail_panel)
         self.content_splitter.setStretchFactor(0, 1)
-        right_layout.addWidget(self.content_splitter)
+
+        # 建立 Stack 來支援不同的全螢幕視圖
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.content_splitter) # Index 0: 照片格
+        
+        self.compare_view = CompareViewWidget(self.db)
+        self.stack.addWidget(self.compare_view)     # Index 1: 比較視圖
+        
+        self.dashboard_view = DashboardViewWidget(self.db)
+        self.stack.addWidget(self.dashboard_view)   # Index 2: 儀表板視圖
+        
+        self.timeline_view = TimelineViewWidget(self.db)
+        self.stack.addWidget(self.timeline_view)    # Index 3: 時間軸視圖
+        
+        self.faces_view = FacesViewWidget(self.db)
+        self.stack.addWidget(self.faces_view)       # Index 4: 人臉群組
+        
+        self.smart_view = SmartAlbumsViewWidget(self.db)
+        self.stack.addWidget(self.smart_view)       # Index 5: 智慧相簿
+        
+        # 建立佔位視圖
+        self.placeholder_view = QWidget()
+        self.placeholder_layout = QVBoxLayout(self.placeholder_view)
+        self.placeholder_label = QLabel("正在開發中...")
+        self.placeholder_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.placeholder_label.setStyleSheet("color:#6c63ff; font-size:24px; font-weight:bold;")
+        self.placeholder_layout.addWidget(self.placeholder_label)
+        self.stack.addWidget(self.placeholder_view) # Index 2: 佔位視圖
+
+        right_layout.addWidget(self.stack)
 
         # 組合左右
         main_layout.addWidget(self.sidebar)
@@ -143,6 +177,10 @@ class MainWindow(QMainWindow):
         self.toolbar.import_requested.connect(self._on_import)
         self.toolbar.export_requested.connect(self._on_export)
         self.toolbar.report_requested.connect(self._on_report)
+        
+        # 專屬視圖的跳轉搜尋邏輯
+        self.faces_view.face_clicked.connect(self._jump_to_search)
+        self.smart_view.album_clicked.connect(self._jump_to_search)
 
         # 照片格 → 詳細面板
         self.photo_grid.photo_selected.connect(self.detail_panel.show_photo)
@@ -153,7 +191,34 @@ class MainWindow(QMainWindow):
         self.detail_panel.db_changed.connect(self._on_db_changed)
 
     def _on_nav_changed(self, nav: str):
-        self.photo_grid.set_nav(nav)
+        SPECIAL_VIEWS = {
+            'map': "地圖視圖"
+        }
+        
+        if nav == 'compare':
+            self.stack.setCurrentWidget(self.compare_view)
+            selected_ids = self.photo_grid._selected_ids
+            photos = [self.photo_grid._photo_map[pid] for pid in selected_ids if pid in self.photo_grid._photo_map]
+            self.compare_view.load_photos(photos)
+        elif nav == 'dashboard':
+            self.stack.setCurrentWidget(self.dashboard_view)
+            self.dashboard_view.load_data()
+        elif nav == 'timeline':
+            self.stack.setCurrentWidget(self.timeline_view)
+            self.timeline_view.load_data()
+        elif nav == 'faces':
+            self.stack.setCurrentWidget(self.faces_view)
+            self.faces_view.load_data()
+        elif nav == 'smart':
+            self.stack.setCurrentWidget(self.smart_view)
+            self.smart_view.load_data()
+        elif nav in SPECIAL_VIEWS:
+            self.stack.setCurrentWidget(self.placeholder_view)
+            self.placeholder_label.setText(f"🚧 {SPECIAL_VIEWS[nav]}\n\n此功能即將推出！")
+        else:
+            self.stack.setCurrentWidget(self.content_splitter)
+            self.photo_grid.set_nav(nav)
+            
         self._update_status()
 
     def _on_folder_selected(self, folder: str):
@@ -163,6 +228,12 @@ class MainWindow(QMainWindow):
     def _on_selection_changed(self, count: int):
         self.toolbar.update_selection(count)
         self._update_status()
+
+    def _jump_to_search(self, keyword: str):
+        self.sidebar.nav_changed.emit('all') # 先切換回總覽
+        self.toolbar.search_input.setFocus()
+        self.toolbar.search_input.setText(keyword)
+        self.photo_grid.set_search(keyword)
 
     def _on_db_changed(self):
         self.sidebar.refresh()

@@ -11,6 +11,7 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer
 from app.database import DatabaseManager, Photo
+from app.ai_engine import get_ai
 
 DIALOG_STYLE = """
 QDialog { background: #111118; color: #e8e8f0; }
@@ -75,8 +76,25 @@ class ScanThread(QThread):
         date_taken, time_taken, cam, lens, iso, shutter, ap, focal, gps, loc = \
             self._read_exif(f)
 
-        # 猜測分類
+        # 1. 先用關鍵字「猜測」分類（基礎保底）
         cat = self._guess_category(f.name.lower(), [])
+        ai_tags = []
+        faces = []
+
+        # 2. 如果是可支援影像，使用 macOS Vision AI 進行深度辨識
+        if file_type in ('jpg', 'heic', 'png'):
+            ai = get_ai()
+            # 這裡會跑原生神經網路分析
+            try:
+                ai_res = ai.classify_photo(str(f))
+                if ai_res:
+                    cat = ai_res['category']
+                    ai_tags = ai_res['tags']
+                    # 如果有偵測到人臉數量，我們紀錄在 faces 清單（暫以 Person 1, 2 表示）
+                    if ai_res['faces'] > 0:
+                        faces = [f"Person {i+1}" for i in range(ai_res['faces'])]
+            except Exception as e:
+                print(f"AI 處理失敗: {e}")
 
         p = Photo(
             name=f.name,
@@ -91,6 +109,7 @@ class ScanThread(QThread):
             camera=cam, lens=lens, iso=iso,
             shutter=shutter, aperture=ap, focal=focal,
             gps=gps, location=loc,
+            ai_tags=ai_tags, faces=faces
         )
         self.db.insert_photo(p)
 

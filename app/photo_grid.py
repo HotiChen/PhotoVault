@@ -484,7 +484,10 @@ class PhotoGridWidget(QWidget):
         while self._grid_layout.count():
             item = self._grid_layout.takeAt(0)
             if item and item.widget():
-                item.widget().setParent(None)
+                widget = item.widget()
+                widget.hide()
+                widget.setParent(None)
+                widget.deleteLater()
         self._cards.clear()
         self._load_more_btn = None  # 已隨 layout 清除，重設為 None
 
