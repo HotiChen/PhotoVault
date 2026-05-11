@@ -365,13 +365,13 @@ class DatabaseManager:
         threshold=10 表示 64 位元中最多允許 10 個位元不同。
         回傳：標記為重複的照片總數。
         """
+        # 先清除舊的 is_dup 標記，再重新計算
+        self.conn.execute("UPDATE photos SET is_dup=0")
+        self.conn.commit()
+
         rows = self.get_all_phashes()
         if not rows:
             return 0
-
-        # 先清除舊的 is_dup 標記，重新計算
-        self.conn.execute("UPDATE photos SET is_dup=0")
-        self.conn.commit()
 
         dup_ids = set()
         for i, (id_a, hash_a) in enumerate(rows):

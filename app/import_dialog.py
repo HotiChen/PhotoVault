@@ -12,6 +12,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer
 from app.database import DatabaseManager, Photo
 from app.ai_engine import get_ai
+from app.hash_utils import compute_dhash, find_dup_id, guess_category, format_size, ratio_to_str
 
 DIALOG_STYLE = """
 QDialog { background: #111118; color: #e8e8f0; }
@@ -70,45 +71,11 @@ class ScanThread(QThread):
 
         self.finished.emit(added)
 
-    @staticmethod
-    def _compute_dhash(path: str, hash_size: int = 8) -> str:
-        """計算 dHash（差異雜湊），回傳 16 進位字串；失敗回傳空字串。"""
-        try:
-            from PIL import Image
-            img = Image.open(path).convert('L').resize(
-                (hash_size + 1, hash_size), Image.LANCZOS)
-            pixels = list(img.getdata())
-            bits = []
-            for row in range(hash_size):
-                for col in range(hash_size):
-                    left  = pixels[row * (hash_size + 1) + col]
-                    right = pixels[row * (hash_size + 1) + col + 1]
-                    bits.append('1' if left > right else '0')
-            return format(int(''.join(bits), 2), '016x')
-        except Exception:
-            return ''
-
-    @staticmethod
-    def _hamming(h1: str, h2: str) -> int:
-        try:
-            return bin(int(h1, 16) ^ int(h2, 16)).count('1')
-        except Exception:
-            return 64
-
-    def _find_dup_id(self, phash: str, threshold: int = 10) -> int:
-        """在已見雜湊中找 Hamming distance ≤ threshold 的照片 id，找不到回傳 -1。"""
-        if not phash:
-            return -1
-        for existing_hash, existing_id in self._seen_hashes:
-            if self._hamming(phash, existing_hash) <= threshold:
-                return existing_id
-        return -1
-
     def _import_file(self, f: Path):
         ext = f.suffix.lower()
         file_type = TYPE_MAP.get(ext, 'jpg')
         size_bytes = f.stat().st_size
-        size_text = self._format_size(size_bytes)
+        size_text = format_size(size_bytes)
         folder_name = f.parent.name
 
         # 嘗試讀取 EXIF（需要 Pillow）
@@ -116,7 +83,7 @@ class ScanThread(QThread):
             self._read_exif(f)
 
         # 1. 先用關鍵字「猜測」分類（基礎保底）
-        cat = self._guess_category(f.name.lower(), [])
+        cat = guess_category(f.name.lower(), [])
         ai_tags = []
         faces = []
 
@@ -134,9 +101,9 @@ class ScanThread(QThread):
                 print(f"AI 處理失敗: {e}")
 
         # 3. 計算感知雜湊，比對是否為視覺重複
-        phash = self._compute_dhash(str(f))
+        phash = compute_dhash(str(f))
         is_dup = False
-        dup_of_id = self._find_dup_id(phash)
+        dup_of_id = find_dup_id(phash, self._seen_hashes)
         if dup_of_id != -1:
             is_dup = True
             # 原始照片也標記為重複
@@ -184,7 +151,7 @@ class ScanThread(QThread):
                 cam = f"{make} {cam}".strip()
             lens   = str(exif.get('LensModel',''))
             iso    = f"ISO {exif.get('ISOSpeedRatings','')}" if exif.get('ISOSpeedRatings') else ''
-            shutter = self._ratio(exif.get('ExposureTime'))
+            shutter = ratio_to_str(exif.get('ExposureTime'))
             ap     = f"f/{exif.get('FNumber',['',''])[0]/exif.get('FNumber',['1','1'])[1]:.1f}" \
                      if isinstance(exif.get('FNumber'),tuple) else ''
             focal_raw = exif.get('FocalLength')
@@ -214,12 +181,6 @@ class ScanThread(QThread):
         ts = f.stat().st_mtime
         return datetime.datetime.fromtimestamp(ts).strftime('%Y-%m-%d')
 
-    def _ratio(self, val):
-        if isinstance(val, tuple) and val[1] != 0:
-            r = val[0]/val[1]
-            return f"1/{int(1/r)}s" if r < 1 else f"{r:.1f}s"
-        return ''
-
     def _dms(self, dms, ref):
         if not dms: return None
         d = dms[0][0]/dms[0][1]
@@ -228,21 +189,6 @@ class ScanThread(QThread):
         result = d + m/60 + s/3600
         return -result if ref in ('S','W') else result
 
-    def _format_size(self, b: int) -> str:
-        if b > 1024**3: return f"{b/1024**3:.1f} GB"
-        if b > 1024**2: return f"{b/1024**2:.1f} MB"
-        return f"{b/1024:.0f} KB"
-
-    def _guess_category(self, name: str, tags: list) -> str:
-        if any(w in name for w in ['cat','dog','pet','animal','猫','狗','柴']):
-            return 'pets'
-        if any(w in name for w in ['food','meal','ramen','拉麵','美食','料理']):
-            return 'food'
-        if any(w in name for w in ['mountain','trail','sea','nature','山','海','風景']):
-            return 'places'
-        if any(w in name for w in ['portrait','family','聚餐','合照','人物']):
-            return 'people'
-        return 'objects'
 
 
 class ImportDialog(QDialog):
