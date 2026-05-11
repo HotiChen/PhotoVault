@@ -195,7 +195,10 @@ class MainWindow(QMainWindow):
             'map': "地圖視圖"
         }
         
-        if nav == 'compare':
+        if nav == 'dup_scan':
+            self._run_dup_scan()
+            return
+        elif nav == 'compare':
             self.stack.setCurrentWidget(self.compare_view)
             selected_ids = self.photo_grid._selected_ids
             photos = [self.photo_grid._photo_map[pid] for pid in selected_ids if pid in self.photo_grid._photo_map]
@@ -234,6 +237,20 @@ class MainWindow(QMainWindow):
         self.toolbar.search_input.setFocus()
         self.toolbar.search_input.setText(keyword)
         self.photo_grid.set_search(keyword)
+
+    def _run_dup_scan(self):
+        from PyQt6.QtWidgets import QApplication
+        self.statusBar().showMessage("🔍 掃描重複照片中，請稍候…")
+        QApplication.processEvents()
+        count = self.db.find_and_mark_duplicates()
+        self.sidebar.refresh()
+        self.stack.setCurrentWidget(self.content_splitter)
+        self.photo_grid.set_nav('dup_scan')
+        if count:
+            self.statusBar().showMessage(f"找到 {count} 張重複照片")
+        else:
+            self.statusBar().showMessage("未找到重複照片")
+        self._update_status()
 
     def _on_db_changed(self):
         self.sidebar.refresh()

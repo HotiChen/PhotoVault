@@ -44,6 +44,8 @@ class Photo:
     faces: list = field(default_factory=list)
     # 縮圖快取路徑
     thumb_path: str = ""
+    # 感知雜湊（用於視覺相似度去重）
+    phash: str = ""
 
     @property
     def ext(self):
@@ -96,6 +98,7 @@ class DatabaseManager:
             rating      INTEGER DEFAULT 0,
             is_fav      INTEGER DEFAULT 0,
             thumb_path  TEXT,
+            phash       TEXT DEFAULT '',
             created_at  TEXT DEFAULT (datetime('now'))
         );
 
@@ -153,8 +156,15 @@ class DatabaseManager:
         CREATE INDEX IF NOT EXISTS idx_dup      ON photos(is_dup);
         CREATE INDEX IF NOT EXISTS idx_thumb    ON photos(thumb_path)
             WHERE thumb_path IS NOT NULL AND thumb_path != '';
+        CREATE INDEX IF NOT EXISTS idx_phash    ON photos(phash)
+            WHERE phash IS NOT NULL AND phash != '';
         """)
         self.conn.commit()
+        # 舊資料庫 migration：補上 phash 欄位
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(photos)")}
+        if 'phash' not in cols:
+            self.conn.execute("ALTER TABLE photos ADD COLUMN phash TEXT DEFAULT ''")
+            self.conn.commit()
 
     # ── Row → Photo ──────────────────────────────────────
     def _row_to_photo(self, row) -> Photo:
@@ -185,7 +195,8 @@ class DatabaseManager:
             camera=exif.get('camera',''), lens=exif.get('lens',''),
             iso=exif.get('iso',''), shutter=exif.get('shutter',''),
             aperture=exif.get('aperture',''), focal=exif.get('focal',''),
-            tags=tags, ai_tags=aitag, faces=faces
+            tags=tags, ai_tags=aitag, faces=faces,
+            phash=d.get('phash','') or ''
         )
 
     # ── Row → Photo（快速版，不查子表）──────────────────────
@@ -206,7 +217,8 @@ class DatabaseManager:
             height=d.get('height', 0), gps=d.get('gps'),
             location=d.get('location', ''), is_dup=bool(d.get('is_dup', 0)),
             rating=d.get('rating', 0), is_fav=bool(d.get('is_fav', 0)),
-            thumb_path=d.get('thumb_path', '')
+            thumb_path=d.get('thumb_path', ''),
+            phash=d.get('phash', '') or ''
             # tags / ai_tags / faces 保持空列表（預設值）
         )
 
@@ -221,6 +233,8 @@ class DatabaseManager:
             conds.append('is_fav=1')
         elif nav == 'rated5':
             conds.append('rating=5')
+        elif nav == 'dup_scan':
+            conds.append('is_dup=1')
         elif nav in ('people', 'pets', 'places', 'food', 'objects'):
             conds.append('category=?'); params.append(nav)
 
@@ -333,6 +347,57 @@ class DatabaseManager:
     def count_dup(self) -> int:
         return self.conn.execute("SELECT COUNT(*) FROM photos WHERE is_dup=1").fetchone()[0]
 
+    def get_all_phashes(self) -> list:
+        """回傳所有有 phash 的照片：[(id, phash), ...]"""
+        rows = self.conn.execute(
+            "SELECT id, phash FROM photos WHERE phash IS NOT NULL AND phash != ''"
+        ).fetchall()
+        return [(r['id'], r['phash']) for r in rows]
+
+    def set_dup(self, photo_id: int, is_dup: bool):
+        self.conn.execute("UPDATE photos SET is_dup=? WHERE id=?",
+                          (1 if is_dup else 0, photo_id))
+        self.conn.commit()
+
+    def find_and_mark_duplicates(self, threshold: int = 10) -> int:
+        """
+        掃描現有照片庫，用 dHash Hamming distance 找視覺重複。
+        threshold=10 表示 64 位元中最多允許 10 個位元不同。
+        回傳：標記為重複的照片總數。
+        """
+        rows = self.get_all_phashes()
+        if not rows:
+            return 0
+
+        # 先清除舊的 is_dup 標記，重新計算
+        self.conn.execute("UPDATE photos SET is_dup=0")
+        self.conn.commit()
+
+        dup_ids = set()
+        for i, (id_a, hash_a) in enumerate(rows):
+            if not hash_a:
+                continue
+            try:
+                int_a = int(hash_a, 16)
+            except ValueError:
+                continue
+            for id_b, hash_b in rows[i + 1:]:
+                if not hash_b:
+                    continue
+                try:
+                    dist = bin(int_a ^ int(hash_b, 16)).count('1')
+                except ValueError:
+                    continue
+                if dist <= threshold:
+                    dup_ids.add(id_a)
+                    dup_ids.add(id_b)
+
+        if dup_ids:
+            self.conn.executemany("UPDATE photos SET is_dup=1 WHERE id=?",
+                                  [(pid,) for pid in dup_ids])
+            self.conn.commit()
+        return len(dup_ids)
+
     def count_rated5(self) -> int:
         return self.conn.execute("SELECT COUNT(*) FROM photos WHERE rating=5").fetchone()[0]
 
@@ -394,12 +459,13 @@ class DatabaseManager:
             INSERT OR REPLACE INTO photos
             (name, path, folder, file_type, category, size_text, size_bytes,
              date_taken, time_taken, width, height, gps, location,
-             is_dup, rating, is_fav, thumb_path)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+             is_dup, rating, is_fav, thumb_path, phash)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """, (p.name, p.path, p.folder, p.file_type, p.category,
               p.size_text, p.size_bytes, p.date_taken, p.time_taken,
               p.width, p.height, p.gps, p.location,
-              1 if p.is_dup else 0, p.rating, 1 if p.is_fav else 0, p.thumb_path))
+              1 if p.is_dup else 0, p.rating, 1 if p.is_fav else 0,
+              p.thumb_path, p.phash))
         pid = cur.lastrowid
 
         self.conn.execute("INSERT OR REPLACE INTO exif VALUES (?,?,?,?,?,?,?)",

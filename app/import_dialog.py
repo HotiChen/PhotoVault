@@ -48,8 +48,13 @@ class ScanThread(QThread):
         super().__init__()
         self.db = db
         self.folder = folder
+        # phash -> photo_id，跨整批匯入追蹤已見過的雜湊值
+        self._seen_hashes: list[tuple[str, int]] = []
 
     def run(self):
+        # 先載入資料庫中已有的 phash，避免跨次匯入漏判
+        self._seen_hashes = self.db.get_all_phashes()
+
         files = [f for f in Path(self.folder).rglob('*')
                  if f.suffix.lower() in SUPPORTED_EXTS]
         total = len(files)
@@ -64,6 +69,40 @@ class ScanThread(QThread):
                 pass
 
         self.finished.emit(added)
+
+    @staticmethod
+    def _compute_dhash(path: str, hash_size: int = 8) -> str:
+        """計算 dHash（差異雜湊），回傳 16 進位字串；失敗回傳空字串。"""
+        try:
+            from PIL import Image
+            img = Image.open(path).convert('L').resize(
+                (hash_size + 1, hash_size), Image.LANCZOS)
+            pixels = list(img.getdata())
+            bits = []
+            for row in range(hash_size):
+                for col in range(hash_size):
+                    left  = pixels[row * (hash_size + 1) + col]
+                    right = pixels[row * (hash_size + 1) + col + 1]
+                    bits.append('1' if left > right else '0')
+            return format(int(''.join(bits), 2), '016x')
+        except Exception:
+            return ''
+
+    @staticmethod
+    def _hamming(h1: str, h2: str) -> int:
+        try:
+            return bin(int(h1, 16) ^ int(h2, 16)).count('1')
+        except Exception:
+            return 64
+
+    def _find_dup_id(self, phash: str, threshold: int = 10) -> int:
+        """在已見雜湊中找 Hamming distance ≤ threshold 的照片 id，找不到回傳 -1。"""
+        if not phash:
+            return -1
+        for existing_hash, existing_id in self._seen_hashes:
+            if self._hamming(phash, existing_hash) <= threshold:
+                return existing_id
+        return -1
 
     def _import_file(self, f: Path):
         ext = f.suffix.lower()
@@ -84,17 +123,24 @@ class ScanThread(QThread):
         # 2. 如果是可支援影像，使用 macOS Vision AI 進行深度辨識
         if file_type in ('jpg', 'heic', 'png'):
             ai = get_ai()
-            # 這裡會跑原生神經網路分析
             try:
                 ai_res = ai.classify_photo(str(f))
                 if ai_res:
                     cat = ai_res['category']
                     ai_tags = ai_res['tags']
-                    # 如果有偵測到人臉數量，我們紀錄在 faces 清單（暫以 Person 1, 2 表示）
                     if ai_res['faces'] > 0:
                         faces = [f"Person {i+1}" for i in range(ai_res['faces'])]
             except Exception as e:
                 print(f"AI 處理失敗: {e}")
+
+        # 3. 計算感知雜湊，比對是否為視覺重複
+        phash = self._compute_dhash(str(f))
+        is_dup = False
+        dup_of_id = self._find_dup_id(phash)
+        if dup_of_id != -1:
+            is_dup = True
+            # 原始照片也標記為重複
+            self.db.set_dup(dup_of_id, True)
 
         p = Photo(
             name=f.name,
@@ -109,9 +155,13 @@ class ScanThread(QThread):
             camera=cam, lens=lens, iso=iso,
             shutter=shutter, aperture=ap, focal=focal,
             gps=gps, location=loc,
-            ai_tags=ai_tags, faces=faces
+            ai_tags=ai_tags, faces=faces,
+            is_dup=is_dup, phash=phash
         )
-        self.db.insert_photo(p)
+        pid = self.db.insert_photo(p)
+        # 加入本次 session 的已知雜湊，讓後續照片也能比對到
+        if phash:
+            self._seen_hashes.append((phash, pid))
 
     def _read_exif(self, f: Path):
         try:
